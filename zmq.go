@@ -278,6 +278,10 @@ func (c *Conn) readFrame(buf []byte, initialFrame bool) (byte, []byte, error) {
 	// timely manner.
 	if !initialFrame {
 		c.conn.SetReadDeadline(time.Now().Add(c.timeout))
+	} else {
+		// Make sure no expired deadline from an earlier, aborted read
+		// is still set, otherwise this read fails at once.
+		c.conn.SetReadDeadline(time.Time{})
 	}
 
 	var flagBuf [1]byte
@@ -453,21 +457,27 @@ func Subscribe(addr string, topics []string, timeout time.Duration) (*Conn, erro
 // terminated, then a timeout error is returned. Otherwise, if it was explicitly
 // terminated, then io.EOF is returned.
 func (c *Conn) Receive(bufs [][]byte) ([][]byte, error) {
-	// If the error is either nil or a non-EOF error, we return it as-is.
 	var err error
 	bufs, err = c.readMessage(bufs)
-	if err != io.EOF {
-		return bufs, err
+	if err == nil {
+		return bufs, nil
 	}
 
-	// We got an EOF, so our socket is disconnected. If the connection was
-	// explicitly terminated, we'll return the EOF error.
+	// If the connection was explicitly terminated, we'll return the EOF
+	// error.
 	select {
 	case <-c.quit:
 		return nil, io.EOF
 	default:
 	}
 
+	// Any read error, not only EOF, leaves the stream in an unknown state:
+	// part of a message may already have been consumed, so the framing is
+	// lost, and an expired read deadline may still be set on the
+	// connection. Reading on from it fails at once, again and again, and
+	// callers that retry on timeouts spin forever while the data piles up
+	// unread. So we always reconnect.
+	//
 	// Otherwise, we'll attempt to reconnect. If successful, we'll replace
 	// the existing connection with the new one. Either way, return a
 	// timeout error.
